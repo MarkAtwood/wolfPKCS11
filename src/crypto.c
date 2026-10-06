@@ -2951,6 +2951,7 @@ CK_RV C_EncryptFinal(CK_SESSION_HANDLE hSession,
                 WP11_Session_SetOpInitialized(session, 0);
                 return CKR_FUNCTION_FAILED;
             }
+            *pulLastEncryptedPartLen = encPartLen;
             break;
     #endif
     #ifdef HAVE_AESCTR
