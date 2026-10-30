@@ -375,6 +375,8 @@ WP11_LOCAL int WP11_Slot_IsLoggedIn(WP11_Slot* slot);
 WP11_LOCAL void WP11_Slot_Logout(WP11_Slot* slot);
 WP11_LOCAL int WP11_Slot_SetSOPin(WP11_Slot* slot, char* pin, int pinLen);
 WP11_LOCAL int WP11_Slot_SetUserPin(WP11_Slot* slot, char* pin, int pinLen);
+WP11_LOCAL int WP11_Slot_ChangeUserPin(WP11_Slot* slot, char* oldPin,
+                                       int oldPinLen, char* pin, int pinLen);
 WP11_LOCAL int WP11_Slot_TokenReset(WP11_Slot* slot, char* pin, int pinLen,
                          char* label);
 WP11_LOCAL void WP11_Slot_GetTokenLabel(WP11_Slot* slot, char* label);
@@ -470,6 +472,8 @@ WP11_LOCAL int WP11_Object_IsDestroyable(WP11_Object* object);
 #ifdef WOLFPKCS11_NSS
 WP11_LOCAL int WP11_Object_SetTrust(WP11_Object* object, unsigned char** data,
                          CK_ULONG* len);
+WP11_LOCAL void WP11_Session_RemoveOtherTrust(WP11_Session* session,
+    WP11_Object* object);
 int WP11_SetStoreDir(const char *dir, size_t dirSz);
 #endif
 

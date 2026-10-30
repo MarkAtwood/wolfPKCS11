@@ -1268,6 +1268,12 @@ CK_RV C_CreateObject(CK_SESSION_HANDLE hSession, CK_ATTRIBUTE_PTR pTemplate,
         (void)WP11_Session_RemoveObject(session, object);
         WP11_Object_Free(object);
     }
+#ifdef WOLFPKCS11_NSS
+    else if (WP11_Object_GetClass(object) == CKO_NSS_TRUST) {
+        /* The new trust object is stored; it replaces the old one. */
+        WP11_Session_RemoveOtherTrust(session, object);
+    }
+#endif
 
     WOLFPKCS11_LEAVE("C_CreateObject", rv);
     return rv;
@@ -2661,6 +2667,36 @@ CK_RV C_EncryptUpdate(CK_SESSION_HANDLE hSession, CK_BYTE_PTR pPart,
     mechanism = WP11_Session_GetMechanism(session);
     switch (mechanism) {
 #ifndef NO_AES
+    #ifdef HAVE_AESECB
+        /* wolfSSL FIPS-eval: multi-part AES-ECB, as NSS's PK11_CipherOp
+         * uses it. Each part must be whole blocks: without padding, NSS's
+         * softoken rejects any other length with CKR_DATA_LEN_RANGE too. */
+        case CKM_AES_ECB:
+            if (!WP11_Session_IsOpInitialized(session, WP11_INIT_AES_ECB_ENC))
+                return CKR_OPERATION_NOT_INITIALIZED;
+            if (!CK_ULONG_FITS_WORD32(ulPartLen) ||
+                    (ulPartLen % AES_BLOCK_SIZE) != 0) {
+                WP11_Session_SetOpInitialized(session, 0);
+                return CKR_DATA_LEN_RANGE;
+            }
+            encPartLen = (word32)ulPartLen;
+            if (pEncryptedPart == NULL) {
+                *pulEncryptedPartLen = encPartLen;
+                return CKR_OK;
+            }
+            if (encPartLen > (word32)*pulEncryptedPartLen)
+                return CKR_BUFFER_TOO_SMALL;
+            if (encPartLen > 0) {
+                ret = WP11_AesEcb_Encrypt(pPart, encPartLen, pEncryptedPart,
+                                          &encPartLen, obj, session);
+                if (ret < 0) {
+                    WP11_Session_SetOpInitialized(session, 0);
+                    return CKR_FUNCTION_FAILED;
+                }
+            }
+            *pulEncryptedPartLen = encPartLen;
+            break;
+    #endif
     #ifdef HAVE_AES_CBC
         case CKM_AES_CBC:
             if (!WP11_Session_IsOpInitialized(session, WP11_INIT_AES_CBC_ENC)) {
@@ -2864,6 +2900,16 @@ CK_RV C_EncryptFinal(CK_SESSION_HANDLE hSession,
     mechanism = WP11_Session_GetMechanism(session);
     switch (mechanism) {
 #ifndef NO_AES
+    #ifdef HAVE_AESECB
+        case CKM_AES_ECB:
+            if (!WP11_Session_IsOpInitialized(session, WP11_INIT_AES_ECB_ENC))
+                return CKR_OPERATION_NOT_INITIALIZED;
+            /* Every part was whole blocks: nothing is left to encrypt. */
+            *pulLastEncryptedPartLen = 0;
+            if (pLastEncryptedPart == NULL)
+                return CKR_OK;
+            break;
+    #endif
     #ifdef HAVE_AES_CBC
         case CKM_AES_CBC:
             if (!WP11_Session_IsOpInitialized(session, WP11_INIT_AES_CBC_ENC))
@@ -3685,6 +3731,35 @@ CK_RV C_DecryptUpdate(CK_SESSION_HANDLE hSession,
     mechanism = WP11_Session_GetMechanism(session);
     switch (mechanism) {
 #ifndef NO_AES
+    #ifdef HAVE_AESECB
+        /* wolfSSL FIPS-eval: multi-part AES-ECB; whole blocks only, as in
+         * C_EncryptUpdate. */
+        case CKM_AES_ECB:
+            if (!WP11_Session_IsOpInitialized(session, WP11_INIT_AES_ECB_DEC))
+                return CKR_OPERATION_NOT_INITIALIZED;
+            if (!CK_ULONG_FITS_WORD32(ulEncryptedPartLen) ||
+                    (ulEncryptedPartLen % AES_BLOCK_SIZE) != 0) {
+                WP11_Session_SetOpInitialized(session, 0);
+                return CKR_ENCRYPTED_DATA_LEN_RANGE;
+            }
+            decPartLen = (word32)ulEncryptedPartLen;
+            if (pPart == NULL) {
+                *pulPartLen = decPartLen;
+                return CKR_OK;
+            }
+            if (decPartLen > (word32)*pulPartLen)
+                return CKR_BUFFER_TOO_SMALL;
+            if (decPartLen > 0) {
+                ret = WP11_AesEcb_Decrypt(pEncryptedPart, decPartLen, pPart,
+                                          &decPartLen, obj, session);
+                if (ret < 0) {
+                    WP11_Session_SetOpInitialized(session, 0);
+                    return CKR_FUNCTION_FAILED;
+                }
+            }
+            *pulPartLen = decPartLen;
+            break;
+    #endif
     #ifdef HAVE_AES_CBC
         case CKM_AES_CBC:
             if (!WP11_Session_IsOpInitialized(session, WP11_INIT_AES_CBC_DEC))
@@ -3874,6 +3949,16 @@ CK_RV C_DecryptFinal(CK_SESSION_HANDLE hSession, CK_BYTE_PTR pLastPart,
     mechanism = WP11_Session_GetMechanism(session);
     switch (mechanism) {
 #ifndef NO_AES
+    #ifdef HAVE_AESECB
+        case CKM_AES_ECB:
+            if (!WP11_Session_IsOpInitialized(session, WP11_INIT_AES_ECB_DEC))
+                return CKR_OPERATION_NOT_INITIALIZED;
+            /* Every part was whole blocks: nothing is left to decrypt. */
+            *pulLastPartLen = 0;
+            if (pLastPart == NULL)
+                return CKR_OK;
+            break;
+    #endif
     #ifdef HAVE_AES_CBC
         case CKM_AES_CBC:
             if (!WP11_Session_IsOpInitialized(session, WP11_INIT_AES_CBC_DEC))
@@ -7773,6 +7858,10 @@ CK_RV C_WrapKey(CK_SESSION_HANDLE hSession,
 
                 rv = C_Encrypt(hSession, serialBuff, serialSize, pWrappedKey,
                     pulWrappedKeyLen);
+                /* C_WrapKey is single-part: a length query or a short buffer
+                 * leaves C_Encrypt's operation active, which would make the
+                 * caller's next C_WrapKey fail with CKR_OPERATION_ACTIVE. */
+                WP11_Session_SetOpInitialized(session, 0);
                 if (rv != CKR_OK)
                     goto err_out;
             }
@@ -8150,7 +8239,16 @@ static int SetKeyExtract(WP11_Session* session, byte* ptr, CK_ULONG length,
     if (ret != 0)
         return CKR_OBJECT_HANDLE_INVALID;
 
-    ret = SymmKeyLen(secret, (word32)length, &symmKeyLen);
+    if (isMac) {
+        /* A MAC key is the whole MAC secret from the key block
+         * (ulMacSizeInBits). The template's CKA_KEY_TYPE and CKA_VALUE_LEN
+         * describe the cipher keys and must not shorten it. */
+        symmKeyLen = length;
+        ret = 0;
+    }
+    else {
+        ret = SymmKeyLen(secret, (word32)length, &symmKeyLen);
+    }
     if (ret == 0) {
         /* Only use the bottom part of the secret for the key. */
         secretKeyData[0] = (unsigned char*)&symmKeyLen;

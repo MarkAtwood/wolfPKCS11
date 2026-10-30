@@ -1321,19 +1321,20 @@ static int wolfPKCS11_Store_Name(int type, CK_ULONG id1, CK_ULONG id2, char* nam
     char homePath[256];
 
     /* Path order:
-     * 1. Environment variable WOLFPKCS11_TOKEN_PATH
-     * 2. NSS store directory, if set using C_Initialize
+     * 1. NSS store directory, if set using C_Initialize: the token belongs
+     *    to the NSS database the caller opened
+     * 2. Environment variable WOLFPKCS11_TOKEN_PATH
      * 3. Home directory with .wolfPKCS11 (or APPDIR with wolfPKCS11 for
      *    Windows)
      * 4. WOLFPKCS11_DEFAULT_TOKEN_PATH, if set
      */
-#ifndef WOLFPKCS11_NO_ENV
-    str = XGETENV("WOLFPKCS11_TOKEN_PATH");
+#ifdef WOLFPKCS11_NSS
+    str = storeDir;
 #endif
 
-#ifdef WOLFPKCS11_NSS
+#ifndef WOLFPKCS11_NO_ENV
     if (str == NULL)
-        str = storeDir;
+        str = XGETENV("WOLFPKCS11_TOKEN_PATH");
 #endif
 
     if (str == NULL) {
@@ -2846,8 +2847,10 @@ int WP11_Object_Copy(WP11_Object *src, WP11_Object *dest)
                     if (ret == 0) {
                         /* Encode the source key to DER with retry logic */
                         if (src->objClass == CKO_PRIVATE_KEY) {
+                            PRIVATE_KEY_UNLOCK();
                             ret = wc_EccPrivateKeyToDer(src->data.ecKey,
                                 derBuf, derSz);
+                            PRIVATE_KEY_LOCK();
                         }
                         else {
                             ret = wc_EccPublicKeyToDer(src->data.ecKey, derBuf,
@@ -4232,8 +4235,10 @@ static int wp11_Object_Encode_EccKey(WP11_Object* object)
 #endif
     if (ret == 0 && object->objClass == CKO_PRIVATE_KEY) {
         /* Encode private key. */
+        PRIVATE_KEY_UNLOCK();
         ret = wc_EccPrivateKeyToDer(object->data.ecKey, object->keyData,
                                                             object->keyDataLen);
+        PRIVATE_KEY_LOCK();
         if (ret >= 0) {
             ret = wp11_EncryptData(object->keyData, object->keyData, ret,
                                     object->slot->token.key,
@@ -5799,6 +5804,200 @@ static int wp11_Object_Encode(WP11_Object* object, int protect)
     return ret;
 }
 
+#ifndef WOLFPKCS11_NO_STORE
+/* Encrypted key data for an object that is swapped in or out on re-key. */
+typedef struct WP11_ReKeyData {
+    WP11_Object* object;                  /* Object the key data is for    */
+    byte* keyData;                        /* Key data not in the object    */
+    byte iv[FIELD_SIZE(WP11_Object, iv)]; /* IV used with keyData          */
+} WP11_ReKeyData;
+
+/**
+ * Check whether the object has stored key data encrypted with the token key.
+ * These are the objects wp11_Object_Store encrypts: private keys, and AES and
+ * generic secret keys.
+ *
+ * @param [in]  object  Key object.
+ * @return  1 when the key data must be re-encrypted on a token key change.
+ * @return  0 otherwise.
+ */
+static int wp11_Object_NeedsReKey(WP11_Object* object)
+{
+    if (object->keyData == NULL)
+        return 0;
+#ifdef WOLFPKCS11_TPM
+    if (object->opFlag & WP11_FLAG_TPM)
+        return 0;
+#endif
+    if (object->objClass == CKO_PRIVATE_KEY)
+        return 1;
+    return object->objClass == CKO_SECRET_KEY &&
+           (object->type == CKK_AES || object->type == CKK_GENERIC_SECRET);
+}
+
+/**
+ * Re-encrypt the object's stored key data under a new token key and fresh IV.
+ *
+ * @param [in]   object  Key object.
+ * @param [in]   oldKey  Token key the key data is currently encrypted with.
+ * @param [in]   newKey  Token key to encrypt the key data with.
+ * @param [out]  reKey   New encrypted key data and IV.
+ * @return  0 on success.
+ * @return  AES_GCM_AUTH_E when the key data is not encrypted with oldKey.
+ * @return  MEMORY_E when dynamic memory allocation fails.
+ * @return  Other -ve on failure.
+ */
+static int wp11_Object_ReKey(WP11_Object* object, byte* oldKey, byte* newKey,
+                             WP11_ReKeyData* reKey)
+{
+    int ret = 0;
+    int len = 0;
+    byte* plain = NULL;
+
+    /* Key data is the encrypted payload followed by the AES-GCM tag. */
+    if (object->keyDataLen < AES_BLOCK_SIZE)
+        ret = BAD_FUNC_ARG;
+    if (ret == 0) {
+        len = object->keyDataLen - AES_BLOCK_SIZE;
+        /* Non-zero allocation for a zero-length secret. */
+        plain = (byte*)XMALLOC(len + 1, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+        reKey->keyData = (byte*)XMALLOC(object->keyDataLen, NULL,
+                                        DYNAMIC_TYPE_TMP_BUFFER);
+        if (plain == NULL || reKey->keyData == NULL)
+            ret = MEMORY_E;
+    }
+    if (ret == 0) {
+        ret = wp11_DecryptData(plain, object->keyData, len, oldKey,
+                               sizeof(object->slot->token.key), object->iv,
+                               sizeof(object->iv), object->devId);
+    }
+    if (ret == 0) {
+        WP11_Lock_LockRW(&object->slot->token.rngLock);
+        ret = wc_RNG_GenerateBlock(&object->slot->token.rng, reKey->iv,
+                                   sizeof(reKey->iv));
+        WP11_Lock_UnlockRW(&object->slot->token.rngLock);
+    }
+    if (ret == 0) {
+        ret = wp11_EncryptData(reKey->keyData, plain, len, newKey,
+                               sizeof(object->slot->token.key), reKey->iv,
+                               sizeof(reKey->iv), object->devId);
+    }
+
+    if (plain != NULL) {
+        wc_ForceZero(plain, len + 1);
+        XFREE(plain, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    }
+    if (ret != 0) {
+        XFREE(reKey->keyData, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+        reKey->keyData = NULL;
+    }
+
+    return ret;
+}
+
+/**
+ * Create new encrypted key data for all protected token objects without
+ * changing any object.
+ * Must be called with the slot lock and the token lock held.
+ *
+ * @param [in]   token   Token object.
+ * @param [in]   oldKey  Current token key.
+ * @param [in]   newKey  New token key.
+ * @param [out]  reKey   New key data for each token object.
+ * @param [out]  cnt     Number of entries in reKey.
+ * @return  0 on success.
+ * @return  MEMORY_E when dynamic memory allocation fails.
+ * @return  Other -ve on failure.
+ */
+static int wp11_Token_ReKeyPrepare(WP11_Token* token, byte* oldKey,
+                                   byte* newKey, WP11_ReKeyData** reKey,
+                                   int* cnt)
+{
+    int ret = 0;
+    int i;
+    WP11_Object* object;
+    WP11_ReKeyData* data;
+
+    *reKey = NULL;
+    *cnt = 0;
+    for (object = token->object; object != NULL; object = object->next)
+        (*cnt)++;
+    if (*cnt == 0)
+        return 0;
+
+    data = (WP11_ReKeyData*)XMALLOC(*cnt * sizeof(*data), NULL,
+                                    DYNAMIC_TYPE_TMP_BUFFER);
+    if (data == NULL) {
+        *cnt = 0;
+        return MEMORY_E;
+    }
+    XMEMSET(data, 0, *cnt * sizeof(*data));
+
+    object = token->object;
+    for (i = 0; ret == 0 && i < *cnt; i++) {
+        data[i].object = object;
+        if (wp11_Object_NeedsReKey(object)) {
+            ret = wp11_Object_ReKey(object, oldKey, newKey, &data[i]);
+            /* Not encrypted with this user's key: left as it is, as
+             * wp11_Object_Decode does. */
+            if (ret == AES_GCM_AUTH_E)
+                ret = 0;
+        }
+        object = object->next;
+    }
+
+    *reKey = data;
+    return ret;
+}
+
+/**
+ * Exchange each object's key data and IV with those in the re-key data.
+ * Calling a second time restores the original key data.
+ * Must be called with the slot lock and the token lock held.
+ *
+ * @param [in, out]  reKey  Re-key data.
+ * @param [in]       cnt    Number of entries in reKey.
+ */
+static void wp11_Token_ReKeySwap(WP11_ReKeyData* reKey, int cnt)
+{
+    int i;
+    byte* keyData;
+    byte iv[FIELD_SIZE(WP11_Object, iv)];
+    WP11_Object* object;
+
+    for (i = 0; i < cnt; i++) {
+        if (reKey[i].keyData != NULL) {
+            object = reKey[i].object;
+
+            keyData = object->keyData;
+            object->keyData = reKey[i].keyData;
+            reKey[i].keyData = keyData;
+
+            XMEMCPY(iv, object->iv, sizeof(iv));
+            XMEMCPY(object->iv, reKey[i].iv, sizeof(object->iv));
+            XMEMCPY(reKey[i].iv, iv, sizeof(reKey[i].iv));
+        }
+    }
+}
+
+/**
+ * Free the re-key data.
+ *
+ * @param [in]  reKey  Re-key data. May be NULL.
+ * @param [in]  cnt    Number of entries in reKey.
+ */
+static void wp11_Token_ReKeyFree(WP11_ReKeyData* reKey, int cnt)
+{
+    int i;
+
+    if (reKey != NULL) {
+        for (i = 0; i < cnt; i++)
+            XFREE(reKey[i].keyData, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+        XFREE(reKey, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    }
+}
+#endif /* !WOLFPKCS11_NO_STORE */
+
 /**
  * Unstore a key object to storage.
  *
@@ -6927,6 +7126,7 @@ static int HashPIN(char* pin, int pinLen, byte* seed, int seedLen, byte* hash,
                    int hashLen, WP11_Slot* slot)
 {
 #ifdef WOLFPKCS11_PBKDF2
+    int ret;
 #if defined(HAVE_FIPS) && defined(WOLFPKCS11_NSS)
     if (pinLen == 0) {
         /* For FIPS, use empty pin of HMAC_FIPS_MIN_KEY bytes when pinLen is 0.
@@ -6936,12 +7136,18 @@ static int HashPIN(char* pin, int pinLen, byte* seed, int seedLen, byte* hash,
          */
         byte emptyPin[HMAC_FIPS_MIN_KEY];
         XMEMSET(emptyPin, 0, sizeof(emptyPin));
-        return wc_PBKDF2_ex(hash, emptyPin, sizeof(emptyPin), seed, seedLen,
+        PRIVATE_KEY_UNLOCK();
+        ret = wc_PBKDF2_ex(hash, emptyPin, sizeof(emptyPin), seed, seedLen,
             PBKDF2_ITERATIONS, hashLen, WC_SHA256, NULL, slot->devId);
+        PRIVATE_KEY_LOCK();
+        return ret;
     }
 #endif
-    return wc_PBKDF2_ex(hash, (byte*)pin, pinLen, seed, seedLen,
+    PRIVATE_KEY_UNLOCK();
+    ret = wc_PBKDF2_ex(hash, (byte*)pin, pinLen, seed, seedLen,
         PBKDF2_ITERATIONS, hashLen, WC_SHA256, NULL, slot->devId);
+    PRIVATE_KEY_LOCK();
+    return ret;
 #elif defined(HAVE_SCRYPT)
     /* Convert PIN into secret using scrypt algorithm. */
     (void)slot;
@@ -7189,6 +7395,15 @@ int WP11_Slot_SOLogin(WP11_Slot* slot, char* pin, int pinLen)
     return ret;
 }
 
+/* wolfSSL FIPS-eval: an NSS build keeps no user login lockout, as NSS's
+ * softoken. With it, a locked token answered the right PIN with
+ * CKR_PIN_INCORRECT, and the count, kept in the token's own file, carried
+ * across NSS processes. Failed logins are still counted for
+ * CKF_USER_PIN_COUNT_LOW. */
+#if !defined(WOLFPKCS11_NO_TIME) && !defined(WOLFPKCS11_NSS)
+    #define WP11_USER_LOGIN_LOCKOUT
+#endif
+
 /**
  * Log the user into the token.
  *
@@ -7204,14 +7419,14 @@ int WP11_Slot_SOLogin(WP11_Slot* slot, char* pin, int pinLen)
 int WP11_Slot_UserLogin(WP11_Slot* slot, char* pin, int pinLen)
 {
     int ret = 0;
-#ifndef WOLFPKCS11_NO_TIME
+#ifdef WP11_USER_LOGIN_LOCKOUT
     time_t now;
     time_t allowed;
 #endif
     int state;
     WP11_Token* token = &slot->token;
 
-#ifndef WOLFPKCS11_NO_TIME
+#ifdef WP11_USER_LOGIN_LOCKOUT
     if (wc_GetTime(&now, sizeof(now)) != 0)
         ret = PIN_INVALID_E;
 #endif
@@ -7226,7 +7441,7 @@ int WP11_Slot_UserLogin(WP11_Slot* slot, char* pin, int pinLen)
             ret = LOGGED_IN_E;
         }
     }
-#ifndef WOLFPKCS11_NO_TIME
+#ifdef WP11_USER_LOGIN_LOCKOUT
     /* Check for too many fails */
     if (ret == 0 && token->userFailedLogin == WP11_MAX_LOGIN_FAILS_USER) {
         allowed = token->userLastFailedLogin + token->userFailLoginTimeout;
@@ -7235,7 +7450,7 @@ int WP11_Slot_UserLogin(WP11_Slot* slot, char* pin, int pinLen)
         else
             ret = PIN_INVALID_E;
     }
-#else
+#elif defined(WOLFPKCS11_NO_TIME)
     token->userFailedLogin = 0;
 #endif
     WP11_Lock_UnlockRW(&slot->lock);
@@ -7252,12 +7467,16 @@ int WP11_Slot_UserLogin(WP11_Slot* slot, char* pin, int pinLen)
         WP11_Lock_LockRW(&slot->lock);
         /* PIN Failed - Update failure info. */
         if (ret == PIN_INVALID_E) {
-#ifndef WOLFPKCS11_NO_TIME
+#ifdef WP11_USER_LOGIN_LOCKOUT
             token->userFailedLogin++;
             if (token->userFailedLogin == WP11_MAX_LOGIN_FAILS_USER) {
                 token->userLastFailedLogin = now;
                 token->userFailLoginTimeout += WP11_USER_LOGIN_FAIL_TIMEOUT;
             }
+#elif defined(WOLFPKCS11_NSS)
+            /* Counted for CKF_USER_PIN_COUNT_LOW only: it never locks. */
+            if (token->userFailedLogin < WP11_MAX_LOGIN_FAILS_USER)
+                token->userFailedLogin++;
 #endif
         }
         /* Worked - clear failure info. */
@@ -7333,8 +7552,205 @@ int WP11_Slot_SetSOPin(WP11_Slot* slot, char* pin, int pinLen)
     return ret;
 }
 
+#ifndef WOLFPKCS11_NO_STORE
+/* Token fields changed when setting the user PIN. */
+typedef struct WP11_UserPinState {
+    byte userPinSeed[PIN_SEED_SZ];
+    byte userPin[PIN_HASH_SZ];
+    int userPinLen;
+    byte userPinEmpty;
+    int tokenFlags;
+    int objCnt;
+    byte seed[PIN_SEED_SZ];
+    byte key[AES_256_KEY_SIZE];
+} WP11_UserPinState;
+
 /**
- * Set the User's PIN.
+ * Save the token fields changed when setting the user PIN.
+ * Must be called with the slot lock and the token lock held.
+ *
+ * @param [in]   token  Token object.
+ * @param [out]  state  Saved fields.
+ */
+static void wp11_Token_SaveUserPinState(WP11_Token* token,
+                                        WP11_UserPinState* state)
+{
+    XMEMCPY(state->userPinSeed, token->userPinSeed, sizeof(state->userPinSeed));
+    XMEMCPY(state->userPin, token->userPin, sizeof(state->userPin));
+    state->userPinLen = token->userPinLen;
+    state->userPinEmpty = token->userPinEmpty;
+    state->tokenFlags = token->tokenFlags;
+    state->objCnt = token->objCnt;
+    XMEMCPY(state->seed, token->seed, sizeof(state->seed));
+    XMEMCPY(state->key, token->key, sizeof(state->key));
+}
+
+/**
+ * Restore the token fields saved before setting the user PIN.
+ * Must be called with the slot lock and the token lock held.
+ *
+ * @param [out]  token  Token object.
+ * @param [in]   state  Saved fields.
+ */
+static void wp11_Token_RestoreUserPinState(WP11_Token* token,
+                                           WP11_UserPinState* state)
+{
+    XMEMCPY(token->userPinSeed, state->userPinSeed, sizeof(token->userPinSeed));
+    XMEMCPY(token->userPin, state->userPin, sizeof(token->userPin));
+    token->userPinLen = state->userPinLen;
+    token->userPinEmpty = state->userPinEmpty;
+    token->tokenFlags = state->tokenFlags;
+    token->objCnt = state->objCnt;
+    XMEMCPY(token->seed, state->seed, sizeof(token->seed));
+    XMEMCPY(token->key, state->key, sizeof(token->key));
+}
+#endif /* !WOLFPKCS11_NO_STORE */
+
+/**
+ * Set the User's PIN, re-encrypting protected token objects when the old PIN
+ * is supplied.
+ * On failure to store the token, the previous PIN and key data are restored in
+ * memory and a store of the previous state is attempted.
+ *
+ * @param  slot       [in]  Slot object.
+ * @param  oldPin     [in]  Current PIN. NULL when not known.
+ * @param  oldPinLen  [in]  Length of current PIN.
+ * @param  pin        [in]  PIN to set.
+ * @param  pinLen     [in]  Length of PIN.
+ * @return  PIN_NOT_SET_E when the old PIN is supplied and no user PIN is set.
+ *          PIN_INVALID_E when the old PIN is supplied and is incorrect.
+ *          BAD_STATE_E when the user PIN changed during the operation.
+ *          -ve value when generating random, hashing PIN, re-encrypting or
+ *          storing fails.
+ *          0 on success.
+ */
+static int wp11_Slot_SetUserPin(WP11_Slot* slot, char* oldPin, int oldPinLen,
+                                char* pin, int pinLen)
+{
+    int ret = 0;
+    WP11_Token* token = &slot->token;
+    byte userPinSeed[PIN_SEED_SZ];
+    byte userPin[PIN_HASH_SZ];
+    byte oldUserPinSeed[PIN_SEED_SZ];
+    byte oldUserPin[PIN_HASH_SZ];
+    byte hash[PIN_HASH_SZ];
+    int oldUserPinLen = 0;
+#ifndef WOLFPKCS11_NO_STORE
+    byte oldSeed[PIN_SEED_SZ];
+    byte seed[PIN_SEED_SZ];
+    byte oldKey[AES_256_KEY_SIZE];
+    byte key[AES_256_KEY_SIZE];
+    WP11_UserPinState saved;
+    WP11_ReKeyData* reKey = NULL;
+    int reKeyCnt = 0;
+#endif
+
+    /* Snapshot the current PIN state. */
+    WP11_Lock_LockRO(&slot->lock);
+    if (oldPin != NULL) {
+        if (token->state != WP11_TOKEN_STATE_INITIALIZED ||
+                !(token->tokenFlags & WP11_TOKEN_FLAG_USER_PIN_SET)) {
+            ret = PIN_NOT_SET_E;
+        }
+        XMEMCPY(oldUserPinSeed, token->userPinSeed, sizeof(oldUserPinSeed));
+        XMEMCPY(oldUserPin, token->userPin, sizeof(oldUserPin));
+        oldUserPinLen = token->userPinLen;
+    }
+#ifndef WOLFPKCS11_NO_STORE
+    XMEMCPY(oldSeed, token->seed, sizeof(oldSeed));
+#endif
+    /* New seeds each time. */
+    if (ret == 0) {
+        WP11_Lock_LockRW(&token->rngLock);
+        ret = wc_RNG_GenerateBlock(&token->rng, userPinSeed,
+                                   sizeof(userPinSeed));
+    #ifndef WOLFPKCS11_NO_STORE
+        if (ret == 0)
+            ret = wc_RNG_GenerateBlock(&token->rng, seed, sizeof(seed));
+    #endif
+        WP11_Lock_UnlockRW(&token->rngLock);
+    }
+    WP11_Lock_UnlockRO(&slot->lock);
+
+    /* Costly Operations done out of lock. */
+    if (ret == 0 && oldPin != NULL) {
+        ret = HashPIN(oldPin, oldPinLen, oldUserPinSeed,
+                      sizeof(oldUserPinSeed), hash, sizeof(hash), slot);
+        if (ret == 0 && !WP11_ConstantCompare(hash, oldUserPin, oldUserPinLen))
+            ret = PIN_INVALID_E;
+    }
+    if (ret == 0) {
+        ret = HashPIN(pin, pinLen, userPinSeed, sizeof(userPinSeed), userPin,
+                      sizeof(userPin), slot);
+    }
+#ifndef WOLFPKCS11_NO_STORE
+    if (ret == 0)
+        ret = HashPIN(pin, pinLen, seed, sizeof(seed), key, sizeof(key), slot);
+    if (ret == 0 && oldPin != NULL) {
+        ret = HashPIN(oldPin, oldPinLen, oldSeed, sizeof(oldSeed), oldKey,
+                      sizeof(oldKey), slot);
+    }
+#endif
+
+    /* Lock order: slot then token. */
+    WP11_Lock_LockRW(&slot->lock);
+    WP11_Lock_LockRW(&token->lock);
+    if (ret == 0 && oldPin != NULL) {
+        if (XMEMCMP(oldUserPinSeed, token->userPinSeed,
+                    sizeof(oldUserPinSeed)) != 0) {
+            ret = BAD_STATE_E;
+        }
+    #ifndef WOLFPKCS11_NO_STORE
+        if (ret == 0 && XMEMCMP(oldSeed, token->seed, sizeof(oldSeed)) != 0)
+            ret = BAD_STATE_E;
+        if (ret == 0) {
+            ret = wp11_Token_ReKeyPrepare(token, oldKey, key, &reKey,
+                                          &reKeyCnt);
+        }
+    #endif
+    }
+    if (ret == 0) {
+    #ifndef WOLFPKCS11_NO_STORE
+        wp11_Token_SaveUserPinState(token, &saved);
+        wp11_Token_ReKeySwap(reKey, reKeyCnt);
+    #endif
+        XMEMCPY(token->userPinSeed, userPinSeed, sizeof(token->userPinSeed));
+        XMEMCPY(token->userPin, userPin, sizeof(token->userPin));
+        token->userPinLen = sizeof(token->userPin);
+        /* Known now: WP11_Slot_Has_Empty_Pin need not hash the PIN again. */
+        token->userPinEmpty = (pinLen == 0) ? 1 : 2;
+        token->tokenFlags |= WP11_TOKEN_FLAG_USER_PIN_SET;
+    #ifndef WOLFPKCS11_NO_STORE
+        XMEMCPY(token->seed, seed, sizeof(token->seed));
+        XMEMCPY(token->key, key, sizeof(token->key));
+        ret = wp11_Token_Store(token, (int)slot->id);
+        if (ret != 0) {
+            wp11_Token_ReKeySwap(reKey, reKeyCnt);
+            wp11_Token_RestoreUserPinState(token, &saved);
+            /* Best effort to put the previous state back in storage. */
+            (void)wp11_Token_Store(token, (int)slot->id);
+            token->objCnt = saved.objCnt;
+        }
+        wc_ForceZero(&saved, sizeof(saved));
+    #endif
+    }
+    WP11_Lock_UnlockRW(&token->lock);
+    WP11_Lock_UnlockRW(&slot->lock);
+
+    wc_ForceZero(hash, sizeof(hash));
+    wc_ForceZero(userPin, sizeof(userPin));
+    wc_ForceZero(oldUserPin, sizeof(oldUserPin));
+#ifndef WOLFPKCS11_NO_STORE
+    wp11_Token_ReKeyFree(reKey, reKeyCnt);
+    wc_ForceZero(oldKey, sizeof(oldKey));
+    wc_ForceZero(key, sizeof(key));
+#endif
+
+    return ret;
+}
+
+/**
+ * Set the User's PIN without knowledge of the current PIN.
  * Store the hash of the PIN and new seed.
  *
  * @param  slot    [in]  Slot object.
@@ -7345,47 +7761,28 @@ int WP11_Slot_SetSOPin(WP11_Slot* slot, char* pin, int pinLen)
  */
 int WP11_Slot_SetUserPin(WP11_Slot* slot, char* pin, int pinLen)
 {
-    int ret = 0;
-    WP11_Token* token;
+    return wp11_Slot_SetUserPin(slot, NULL, 0, pin, pinLen);
+}
 
-    WP11_Lock_LockRW(&slot->lock);
-    token = &slot->token;
-    /* New seed each time. */
-    WP11_Lock_LockRW(&slot->token.rngLock);
-    ret = wc_RNG_GenerateBlock(&slot->token.rng, token->userPinSeed,
-                                                    sizeof(token->userPinSeed));
-#ifndef WOLFPKCS11_NO_STORE
-    if (ret == 0) {
-        ret = wc_RNG_GenerateBlock(&slot->token.rng, token->seed,
-                                                           sizeof(token->seed));
-    }
-#endif
-    WP11_Lock_UnlockRW(&slot->token.rngLock);
-    if (ret == 0) {
-        WP11_Lock_UnlockRW(&slot->lock);
-        /* Costly Operation done out of lock. */
-        token->userPinEmpty = 0;
-        ret = HashPIN(pin, pinLen, token->userPinSeed,
-                                     sizeof(token->userPinSeed), token->userPin,
-                                     sizeof(token->userPin), slot);
-    #ifndef WOLFPKCS11_NO_STORE
-        if (ret == 0) {
-            ret = HashPIN(pin, pinLen, token->seed, sizeof(token->seed),
-                token->key, sizeof(token->key), slot);
-        }
-    #endif
-        WP11_Lock_LockRW(&slot->lock);
-    }
-    if (ret == 0) {
-        token->userPinLen = sizeof(token->userPin);
-        token->tokenFlags |= WP11_TOKEN_FLAG_USER_PIN_SET;
-    #ifndef WOLFPKCS11_NO_STORE
-        ret = wp11_Token_Store(token, (int)slot->id);
-    #endif
-    }
-    WP11_Lock_UnlockRW(&slot->lock);
-
-    return ret;
+/**
+ * Change the User's PIN and re-encrypt protected token objects.
+ *
+ * @param  slot       [in]  Slot object.
+ * @param  oldPin     [in]  Current PIN.
+ * @param  oldPinLen  [in]  Length of current PIN.
+ * @param  pin        [in]  PIN to set.
+ * @param  pinLen     [in]  Length of PIN.
+ * @return  PIN_NOT_SET_E when no user PIN is set.
+ *          PIN_INVALID_E when the current PIN is incorrect.
+ *          BAD_STATE_E when the user PIN changed during the operation.
+ *          -ve value when generating random, hashing PIN or re-encrypting
+ *          fails.
+ *          0 on success.
+ */
+int WP11_Slot_ChangeUserPin(WP11_Slot* slot, char* oldPin, int oldPinLen,
+                            char* pin, int pinLen)
+{
+    return wp11_Slot_SetUserPin(slot, oldPin, oldPinLen, pin, pinLen);
 }
 
 /**
@@ -9662,6 +10059,60 @@ int WP11_Object_SetTrust(WP11_Object* object, unsigned char** data,
         WP11_Lock_UnlockRW(object->lock);
 
     return CKR_OK;
+}
+
+/* Next object, other than keep, of keep's trust class for the same
+ * certificate (CKA_ISSUER and CKA_SERIAL_NUMBER) in the same store. */
+static WP11_Object* wp11_OtherTrust(WP11_Object* list, WP11_Object* keep)
+{
+    WP11_Object* curr;
+
+    for (curr = list; curr != NULL; curr = curr->next) {
+        if (curr == keep || curr->objClass != keep->objClass ||
+                !WP11_Object_IsDestroyable(curr))
+            continue;
+        if (curr->issuerLen == keep->issuerLen &&
+                curr->serialLen == keep->serialLen &&
+                (curr->issuerLen == 0 ||
+                 XMEMCMP(curr->issuer, keep->issuer, curr->issuerLen) == 0) &&
+                (curr->serialLen == 0 ||
+                 XMEMCMP(curr->serial, keep->serial, curr->serialLen) == 0))
+            return curr;
+    }
+    return NULL;
+}
+
+/**
+ * Remove the other trust objects for the certificate of a new trust object.
+ *
+ * NSS changes trust by creating a new trust object and relies on the token
+ * to replace the old one, as softoken does. Without this the old object
+ * stays, lookups can return it, and a trust change (including removing
+ * trust) has no effect.
+ *
+ * @param  session  [in]  Session the new object was created on.
+ * @param  object   [in]  New trust object (already stored); it is kept.
+ */
+void WP11_Session_RemoveOtherTrust(WP11_Session* session, WP11_Object* object)
+{
+    WP11_Object* old;
+
+    for (;;) {
+        /* RemoveObject takes the token lock, so find under it, then drop. */
+        if (object->onToken) {
+            WP11_Lock_LockRO(&session->slot->token.lock);
+            old = wp11_OtherTrust(session->slot->token.object, object);
+            WP11_Lock_UnlockRO(&session->slot->token.lock);
+        }
+        else {
+            old = wp11_OtherTrust(session->object, object);
+        }
+        if (old == NULL)
+            break;
+        /* As C_DestroyObject: unlinked even when re-storing fails. */
+        (void)WP11_Session_RemoveObject(session, old);
+        WP11_Object_Free(old);
+    }
 }
 #endif
 
@@ -15403,8 +15854,13 @@ int WP11_Digest_Single(unsigned char* data, word32 dataLen,
 int WP11_PBKDF2(byte* output, const byte* passwd, int pLen,
     const byte* salt, int sLen, int iterations, int kLen, int hashType)
 {
-    return wc_PBKDF2(output, passwd, pLen, salt, sLen, iterations, kLen,
+    int ret;
+
+    PRIVATE_KEY_UNLOCK();
+    ret = wc_PBKDF2(output, passwd, pLen, salt, sLen, iterations, kLen,
         hashType);
+    PRIVATE_KEY_LOCK();
+    return ret;
 }
 
 int WP11_PKCS12_PBKDF(byte* output, const byte* passwd, int pLen,

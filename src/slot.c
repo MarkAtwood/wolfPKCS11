@@ -284,11 +284,14 @@ CK_RV C_GetTokenInfo(CK_SLOT_ID slotID, CK_TOKEN_INFO_PTR pInfo)
 #endif
     if (cnt > 0)
         pInfo->flags |= CKF_USER_PIN_COUNT_LOW;
+#ifndef WOLFPKCS11_NSS
+    /* wolfSSL FIPS-eval: the NSS build never locks the user PIN. */
     if (cnt == WP11_MAX_LOGIN_FAILS_USER - 1)
         pInfo->flags |= CKF_USER_PIN_FINAL_TRY;
 #ifndef WOLFPKCS11_NO_TIME
     else if (cnt == WP11_MAX_LOGIN_FAILS_USER && now < expire)
         pInfo->flags |= CKF_USER_PIN_LOCKED;
+#endif
 #endif
 
     if (WP11_Slot_IsTokenInitialized(slot))
@@ -1472,19 +1475,18 @@ CK_RV C_SetPIN(CK_SESSION_HANDLE hSession, CK_UTF8CHAR_PTR pOldPin,
         }
     }
     else {
-        ret = WP11_Slot_CheckUserPin(slot, (char*)pOldPin, (int)ulOldLen);
+        ret = WP11_Slot_ChangeUserPin(slot, (char*)pOldPin, (int)ulOldLen,
+                                      (char*)pNewPin, (int)ulNewLen);
         if (ret == PIN_NOT_SET_E) {
             rv = CKR_USER_PIN_NOT_INITIALIZED;
             WOLFPKCS11_LEAVE("C_SetPIN", rv);
             return rv;
         }
-        if (ret != 0) {
+        if (ret == PIN_INVALID_E) {
             rv = CKR_PIN_INCORRECT;
             WOLFPKCS11_LEAVE("C_SetPIN", rv);
             return rv;
         }
-
-        ret = WP11_Slot_SetUserPin(slot, (char*)pNewPin, (int)ulNewLen);
         if (ret != 0) {
             rv = CKR_FUNCTION_FAILED;
             WOLFPKCS11_LEAVE("C_SetPIN", rv);
