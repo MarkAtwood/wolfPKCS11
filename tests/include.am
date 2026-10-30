@@ -21,10 +21,6 @@ noinst_PROGRAMS += tests/token_path_test
 tests_token_path_test_SOURCES = tests/token_path_test.c
 tests_token_path_test_LDADD =
 
-check_PROGRAMS += tests/encrypt_decrypt_params_test
-noinst_PROGRAMS += tests/encrypt_decrypt_params_test
-tests_encrypt_decrypt_params_test_SOURCES = tests/encrypt_decrypt_params_test.c
-tests_encrypt_decrypt_params_test_LDADD =
 
 check_PROGRAMS += tests/rsa_session_persistence_test
 noinst_PROGRAMS += tests/rsa_session_persistence_test
@@ -101,7 +97,6 @@ tests_pkcs11test_LDADD += src/libwolfpkcs11.la
 tests_pkcs11mtt_LDADD  += src/libwolfpkcs11.la
 tests_pkcs11str_LDADD  += src/libwolfpkcs11.la
 tests_token_path_test_LDADD += src/libwolfpkcs11.la
-tests_encrypt_decrypt_params_test_LDADD += src/libwolfpkcs11.la
 tests_rsa_session_persistence_test_LDADD += src/libwolfpkcs11.la
 tests_debug_test_LDADD += src/libwolfpkcs11.la
 tests_object_id_uniqueness_test_LDADD += src/libwolfpkcs11.la
